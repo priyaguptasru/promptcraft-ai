@@ -1,18 +1,27 @@
+import time
 from openai import (
     OpenAI,
     AuthenticationError,
+    PermissionDeniedError,
+    BadRequestError,
     RateLimitError,
     NotFoundError,
+    APIConnectionError,
+    APITimeoutError,
+    APIStatusError,
     APIError,
 )
 from app.config import settings
 
-# Free-tier Gemini models tried in order if the primary model hits a rate limit
+# Free-tier Gemini models ordered by reliability and speed
 FALLBACK_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
 ]
+
+# HTTP status codes that represent temporary model/server issues worth retrying
+RETRYABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
 
 
 def build_system_instruction(language: str, is_regenerate: bool) -> str:
@@ -81,67 +90,136 @@ Output Format: Group by category. For each question, list (1) the question, (2) 
 """.strip()
 
 
+def _call_model(
+    client: OpenAI, model_name: str, messages: list[dict], temperature: float
+):
+    """
+    Calls a single Gemini model. If a specific model rejects `reasoning_effort`,
+    automatically retries that same model without the parameter.
+    """
+    try:
+        return client.chat.completions.create(
+            model=model_name,
+            reasoning_effort="low",
+            temperature=temperature,
+            messages=messages,
+        )
+    except BadRequestError as exc:
+        if "reasoning_effort" in str(exc).lower():
+            return client.chat.completions.create(
+                model=model_name,
+                temperature=temperature,
+                messages=messages,
+            )
+        raise
+
+
 def generate_structured_prompt(
     user_input: str, language: str, is_regenerate: bool = False
 ) -> str:
     """
     Calls Google Gemini's OpenAI-compatible API and returns an engineer-grade prompt.
-    Automatically falls back across free-tier models if one hits a rate limit.
+    Handles missing/invalid API keys, safety blocks, timeouts, network drops,
+    rate limits (429), missing models (404), and server overloads (500/502/503/504).
     """
-
     if (
         not settings.GEMINI_API_KEY
         or settings.GEMINI_API_KEY == "your_gemini_api_key_here"
     ):
         raise ValueError(
-            "Gemini API key is not configured. Open backend/.env and paste your free AIza... key from Google AI Studio."
+            "Gemini API key is not configured. Add GEMINI_API_KEY to your environment settings."
         )
 
     client = OpenAI(
         api_key=settings.GEMINI_API_KEY,
         base_url=settings.GEMINI_BASE_URL,
+        timeout=30.0,
+        max_retries=0,  # Managed explicitly below across fallback models
     )
-    system_instruction = build_system_instruction(language, is_regenerate)
 
-    # Build a deduplicated list starting with the configured model, followed by fallbacks
-    models_to_try = list(dict.fromkeys([settings.GEMINI_MODEL, *FALLBACK_MODELS]))
-    last_rate_limit_error = None
+    system_instruction = build_system_instruction(language, is_regenerate)
+    temperature = 0.75 if is_regenerate else 0.55
+    messages = [
+        {"role": "system", "content": system_instruction},
+        {
+            "role": "user",
+            "content": f"Engineer a compact, high-impact AI prompt for this input:\n\n{user_input}",
+        },
+    ]
+
+    # Deduplicate while preserving priority: configured model first, then fallbacks
+    models_to_try = list(
+        dict.fromkeys(m for m in [settings.GEMINI_MODEL, *FALLBACK_MODELS] if m)
+    )
+
+    last_error_type = None
 
     for model_name in models_to_try:
         try:
-            response = client.chat.completions.create(
-                model=model_name,
-                # Keeps responses fast and avoids excessive thinking tokens
-                reasoning_effort="low",
-                # Balanced creativity for sharp, structured engineering
-                temperature=0.75 if is_regenerate else 0.55,
-                messages=[
-                    {"role": "system", "content": system_instruction},
-                    {
-                        "role": "user",
-                        "content": f"Engineer a compact, high-impact AI prompt for this input:\n\n{user_input}",
-                    },
-                ],
-            )
+            response = _call_model(client, model_name, messages, temperature)
 
-            content = response.choices[0].message.content
+            if not response.choices:
+                last_error_type = "empty"
+                continue
+
+            choice = response.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            content = choice.message.content if choice.message else None
+
+            if finish_reason == "content_filter":
+                raise ValueError(
+                    "Your input triggered AI safety filters. Please rephrase your idea and try again."
+                )
+
             if content and content.strip():
                 return content.strip()
 
-        except AuthenticationError:
-            raise PermissionError(
-                "Invalid Gemini API key. Please check GEMINI_API_KEY in your environment settings."
-            )
-        except (RateLimitError, NotFoundError) as exc:
-            # Automatically try the next free-tier Gemini model in the list
-            last_rate_limit_error = exc
+            # Empty text response -> try next fallback model
+            last_error_type = "empty"
+            time.sleep(0.4)
             continue
-        except APIError as exc:
-            raise RuntimeError(f"Gemini API error: {exc}")
 
-    if last_rate_limit_error:
+        except (AuthenticationError, PermissionDeniedError):
+            raise PermissionError(
+                "Invalid or unauthorized Gemini API key. Please verify GEMINI_API_KEY in Render/backend settings."
+            )
+        except BadRequestError as exc:
+            raise ValueError(f"Invalid request sent to AI service: {exc.message}")
+        except APITimeoutError:
+            last_error_type = "timeout"
+            continue
+        except APIConnectionError:
+            last_error_type = "connection"
+            time.sleep(0.5)
+            continue
+        except APIStatusError as exc:
+            if exc.status_code in RETRYABLE_STATUS_CODES:
+                last_error_type = f"http_{exc.status_code}"
+                time.sleep(0.5)
+                continue
+            raise RuntimeError(f"Gemini API error ({exc.status_code}): {exc.message}")
+        except APIError:
+            last_error_type = "api_error"
+            time.sleep(0.5)
+            continue
+
+    if last_error_type == "timeout":
+        raise TimeoutError(
+            "The AI service took too long to respond. Please try again in a moment."
+        )
+    if last_error_type == "connection":
         raise RuntimeError(
-            "All free-tier Gemini models are temporarily busy. Please wait 15 seconds and click Generate again."
+            "Unable to connect to Google Gemini servers. Please check network connectivity and try again."
+        )
+    if last_error_type == "http_429":
+        raise RuntimeError(
+            "Free-tier rate limit reached across all available models. Please wait 15 seconds and try again."
+        )
+    if last_error_type in {"http_500", "http_502", "http_503", "http_504"}:
+        raise RuntimeError(
+            "Google Gemini's free servers are temporarily overloaded. Please wait 10 seconds and click Generate again."
         )
 
-    raise RuntimeError("Gemini returned an empty response. Please try again.")
+    raise RuntimeError(
+        "The AI model returned an empty response. Please rephrase your idea or try again."
+    )

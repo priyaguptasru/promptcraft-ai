@@ -7,10 +7,10 @@ from app.prompt_service import generate_structured_prompt
 app = FastAPI(
     title="AI Prompt Generator API (Google Gemini)",
     description="Converts casual ideas into structured AI prompts in English or Hindi using Google Gemini.",
-    version="2.0.0",
+    version="2.1.0",
 )
 
-# Enable CORS so the React frontend (port 5173) can call this FastAPI server (port 8000)
+# Enable CORS so the React frontend (local or Vercel) can call this FastAPI server
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -26,7 +26,7 @@ app.add_middleware(
 
 @app.get("/health")
 def health_check():
-    """Simple health check endpoint to confirm the backend is running."""
+    """Health check endpoint to verify that the backend server is live."""
     return {
         "status": "ok",
         "provider": "Google Gemini API",
@@ -37,8 +37,8 @@ def health_check():
 @app.post("/api/generate-prompt", response_model=PromptResponse)
 def create_prompt(payload: PromptRequest):
     """
-    Receives user input and chosen language, calls Google Gemini,
-    and returns a clean, structured prompt.
+    Receives user input and chosen language, calls Google Gemini with automatic
+    error recovery, and returns a clean, structured prompt.
     """
     try:
         result = generate_structured_prompt(
@@ -52,6 +52,8 @@ def create_prompt(payload: PromptRequest):
         raise HTTPException(status_code=400, detail=str(err))
     except PermissionError as err:
         raise HTTPException(status_code=401, detail=str(err))
+    except TimeoutError as err:
+        raise HTTPException(status_code=504, detail=str(err))
     except RuntimeError as err:
         raise HTTPException(status_code=502, detail=str(err))
     except Exception:
