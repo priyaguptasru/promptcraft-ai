@@ -1,5 +1,18 @@
-from openai import OpenAI, AuthenticationError, RateLimitError, APIError
+from openai import (
+    OpenAI,
+    AuthenticationError,
+    RateLimitError,
+    NotFoundError,
+    APIError,
+)
 from app.config import settings
+
+# Free-tier Gemini models tried in order if the primary model hits a rate limit
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 
 
 def build_system_instruction(language: str, is_regenerate: bool) -> str:
@@ -71,7 +84,10 @@ Output Format: Group by category. For each question, list (1) the question, (2) 
 def generate_structured_prompt(
     user_input: str, language: str, is_regenerate: bool = False
 ) -> str:
-    """Calls Google Gemini's OpenAI-compatible API and returns an engineer-grade prompt."""
+    """
+    Calls Google Gemini's OpenAI-compatible API and returns an engineer-grade prompt.
+    Automatically falls back across free-tier models if one hits a rate limit.
+    """
 
     if (
         not settings.GEMINI_API_KEY
@@ -87,39 +103,45 @@ def generate_structured_prompt(
     )
     system_instruction = build_system_instruction(language, is_regenerate)
 
-    try:
-        response = client.chat.completions.create(
-            model=settings.GEMINI_MODEL,
-            # Keeps responses fast and avoids excessive thinking tokens
-            reasoning_effort="low",
-            # Balanced creativity for sharp, structured engineering
-            temperature=0.75 if is_regenerate else 0.55,
-            messages=[
-                {"role": "system", "content": system_instruction},
-                {
-                    "role": "user",
-                    "content": f"Engineer a compact, high-impact AI prompt for this input:\n\n{user_input}",
-                },
-            ],
-        )
+    # Build a deduplicated list starting with the configured model, followed by fallbacks
+    models_to_try = list(dict.fromkeys([settings.GEMINI_MODEL, *FALLBACK_MODELS]))
+    last_rate_limit_error = None
 
-        content = response.choices[0].message.content
-        if not content or not content.strip():
-            finish_reason = getattr(response.choices[0], "finish_reason", "unknown")
-            raise RuntimeError(
-                f"Gemini returned an empty response (finish_reason: {finish_reason}). Please try again."
+    for model_name in models_to_try:
+        try:
+            response = client.chat.completions.create(
+                model=model_name,
+                # Keeps responses fast and avoids excessive thinking tokens
+                reasoning_effort="low",
+                # Balanced creativity for sharp, structured engineering
+                temperature=0.75 if is_regenerate else 0.55,
+                messages=[
+                    {"role": "system", "content": system_instruction},
+                    {
+                        "role": "user",
+                        "content": f"Engineer a compact, high-impact AI prompt for this input:\n\n{user_input}",
+                    },
+                ],
             )
 
-        return content.strip()
+            content = response.choices[0].message.content
+            if content and content.strip():
+                return content.strip()
 
-    except AuthenticationError:
-        raise PermissionError(
-            "Invalid Gemini API key. Please check GEMINI_API_KEY in backend/.env."
-        )
-    except RateLimitError:
+        except AuthenticationError:
+            raise PermissionError(
+                "Invalid Gemini API key. Please check GEMINI_API_KEY in your environment settings."
+            )
+        except (RateLimitError, NotFoundError) as exc:
+            # Automatically try the next free-tier Gemini model in the list
+            last_rate_limit_error = exc
+            continue
+        except APIError as exc:
+            raise RuntimeError(f"Gemini API error: {exc}")
+
+    if last_rate_limit_error:
         raise RuntimeError(
-            "Gemini free-tier rate limit reached. Wait a few seconds and try again, "
-            "or switch GEMINI_MODEL to gemini-3.5-flash-lite in backend/.env."
+            "All free-tier Gemini models are temporarily busy. Please wait 15 seconds and click Generate again."
         )
-    except APIError as exc:
-        raise RuntimeError(f"Gemini API error: {exc}")
+
+    raise RuntimeError("Gemini returned an empty response. Please try again.")
